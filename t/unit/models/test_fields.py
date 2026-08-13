@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from decimal import Decimal
 import pytest
 from mode.utils.mocks import Mock
@@ -6,13 +7,26 @@ from faust.exceptions import ValidationError
 from faust.models.fields import (
     BooleanField,
     BytesField,
+    DatetimeField,
     DecimalField,
     FieldDescriptor,
+    StringField,
+    field_for_type,
 )
 
 
 class X(Record):
     foo: str
+
+
+class WithCoercion(Record, isodates=True, decimals=True):
+    date: datetime
+    amount: Decimal
+
+
+class WithoutCoercion(Record):
+    date: datetime
+    amount: Decimal
 
 
 class test_ValidationError:
@@ -168,6 +182,58 @@ class test_DecimalField:
         f = DecimalField(max_digits=4, coerce=True, field='foo')
         with pytest.raises(ValidationError):
             raise next(f.validate(value))
+
+
+class test_DecimalField_to_python:
+
+    def test_coerces_when_decimals_enabled(self):
+        f = DecimalField(field='amount', model=WithCoercion, coerce=False)
+        assert f.to_python('1.5') == Decimal('1.5')
+
+    def test_keeps_value_when_decimals_disabled(self):
+        f = DecimalField(field='amount', model=WithoutCoercion, coerce=False)
+        assert f.to_python('1.5') == '1.5'
+
+    def test_delegates_to_compiled_type_expression(self):
+        f = DecimalField(field='amount', model=WithCoercion, coerce=False)
+        f._to_python = lambda value: Decimal(value) + 1
+        assert f.to_python('1.5') == Decimal('2.5')
+
+
+class test_DatetimeField_to_python:
+
+    def test_coerces_when_isodates_enabled(self):
+        f = DatetimeField(field='date', model=WithCoercion, coerce=False)
+        assert f.to_python('2021-01-01T00:00:00+00:00') == datetime(
+            2021, 1, 1, tzinfo=timezone.utc)
+
+    def test_keeps_value_when_isodates_disabled(self):
+        f = DatetimeField(field='date', model=WithoutCoercion, coerce=False)
+        assert f.to_python('2021-01-01T00:00:00+00:00') == (
+            '2021-01-01T00:00:00+00:00')
+
+    def test_delegates_to_compiled_type_expression(self):
+        f = DatetimeField(field='date', model=WithCoercion, coerce=False)
+        f._to_python = lambda value: datetime(2000, 1, 1)
+        assert f.to_python('2021-01-01') == datetime(2000, 1, 1)
+
+
+class test_field_for_type:
+
+    def test_exact_type(self):
+        assert field_for_type(str) == (StringField, None)
+
+    def test_subclass_of_known_type(self):
+        class MyStr(str):
+            ...
+
+        assert field_for_type(MyStr) == (StringField, None)
+
+    def test_unknown_type(self):
+        class Unknown:
+            ...
+
+        assert field_for_type(Unknown) == (FieldDescriptor, None)
 
 
 class test_BytesField:
