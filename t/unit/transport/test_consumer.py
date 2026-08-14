@@ -25,6 +25,21 @@ TP2 = TP('foo', 1)
 TP3 = TP('bar', 3)
 
 
+def new_message(tp: TP, offset: int) -> Message:
+    return Message(
+        topic=tp.topic,
+        partition=tp.partition,
+        offset=offset,
+        timestamp=1234.4,
+        timestamp_type=1,
+        headers={},
+        key=b'key',
+        value=b'value',
+        checksum=None,
+        tp=tp,
+    )
+
+
 class test_Fetcher:
 
     @pytest.fixture
@@ -1024,6 +1039,672 @@ class test_Consumer:
     def test_close(self, *, consumer):
         consumer.close()
 
+    #
+    # Buffered partition tracking.
+    #
+
+    def test_on_buffer_full(self, *, consumer):
+        consumer._active_partitions = {TP1, TP2}
+
+        consumer.on_buffer_full(TP1)
+
+        assert consumer._active_partitions == {TP2}
+        assert consumer._buffered_partitions == {TP1}
+
+    def test_on_buffer_full__active_partitions_not_cached(self, *, consumer):
+        consumer._active_partitions = None
+        consumer.current_assignment.update({TP1, TP2})
+
+        consumer.on_buffer_full(TP2)
+
+        assert consumer._active_partitions == {TP1}
+        assert consumer._buffered_partitions == {TP2}
+
+    def test_on_buffer_drop(self, *, consumer):
+        consumer._active_partitions = {TP1, TP2}
+        consumer.on_buffer_full(TP1)
+
+        consumer.on_buffer_drop(TP1)
+
+        assert consumer._active_partitions == {TP1, TP2}
+        assert not consumer._buffered_partitions
+
+    def test_on_buffer_drop__not_buffered(self, *, consumer):
+        consumer._active_partitions = {TP2}
+        consumer._buffered_partitions = {TP3}
+
+        consumer.on_buffer_drop(TP1)
+
+        # unknown partition is not resumed by accident.
+        assert consumer._active_partitions == {TP2}
+        assert consumer._buffered_partitions == {TP3}
+
+    def test_on_buffer_full__then_paused(self, *, consumer):
+        consumer._active_partitions = {TP1, TP2}
+        consumer.on_buffer_full(TP1)
+        consumer.pause_partitions([TP1])
+
+        consumer.on_buffer_drop(TP1)
+
+        # dropping the buffer for a paused partition will resume it,
+        # even though it is still in the set of paused partitions.
+        assert consumer._active_partitions == {TP1, TP2}
+        assert consumer._paused_partitions == {TP1}
+
+    #
+    # Acking/offset tracking.
+    #
+
+    def _enable_acks(self, consumer, enabled=True):
+        consumer.app.topics.acks_enabled_for = Mock(return_value=enabled)
+
+    def test_ack__tracks_offset(self, *, consumer):
+        self._enable_acks(consumer)
+        message = new_message(TP1, 30)
+        consumer.track_message(message)
+        assert message in consumer.unacked
+
+        assert consumer.ack(message)
+
+        assert message.acked
+        assert consumer._acked[TP1] == [30]
+        assert consumer._acked_index[TP1] == {30}
+        assert consumer._n_acked == 1
+        assert message not in consumer.unacked
+
+    def test_ack__consecutive_offsets(self, *, consumer):
+        self._enable_acks(consumer)
+        for offset in (30, 31, 32):
+            assert consumer.ack(new_message(TP1, offset))
+
+        assert consumer._acked[TP1] == [30, 31, 32]
+        assert consumer._acked_index[TP1] == {30, 31, 32}
+        assert consumer._n_acked == 3
+        assert consumer._new_offset(TP1) == 32
+
+    def test_ack__already_acked_offset_not_tracked_twice(self, *, consumer):
+        self._enable_acks(consumer)
+        assert consumer.ack(new_message(TP1, 30))
+
+        # a second message for the same offset must not be tracked again.
+        assert not consumer.ack(new_message(TP1, 30))
+
+        assert consumer._acked[TP1] == [30]
+        assert consumer._n_acked == 1
+
+    def test_ack__offset_already_committed(self, *, consumer):
+        self._enable_acks(consumer)
+        consumer._committed_offset[TP1] = 30
+        message = new_message(TP1, 30)
+
+        assert not consumer.ack(message)
+
+        assert message.acked  # message is still marked as acked
+        assert not consumer._acked[TP1]
+        assert not consumer._acked_index[TP1]
+        assert not consumer._n_acked
+
+    def test_ack__offset_after_committed(self, *, consumer):
+        self._enable_acks(consumer)
+        consumer._committed_offset[TP1] = 30
+
+        assert consumer.ack(new_message(TP1, 31))
+
+        assert consumer._acked[TP1] == [31]
+
+    def test_ack__acks_disabled_for_topic(self, *, consumer):
+        self._enable_acks(consumer, enabled=False)
+        message = new_message(TP1, 30)
+        consumer.track_message(message)
+
+        assert not consumer.ack(message)
+
+        assert message.acked
+        assert not consumer._acked[TP1]
+        assert not consumer._n_acked
+        # message is never removed from the set of unacked messages.
+        assert message in consumer.unacked
+
+    @pytest.mark.asyncio
+    async def test_ack__notifies_waiter(self, *, consumer):
+        self._enable_acks(consumer)
+
+        async def ack_soon():
+            await asyncio.sleep(0)
+            assert consumer.ack(new_message(TP1, 30))
+
+        await asyncio.gather(
+            consumer._wait_for_ack(timeout=1.0),
+            ack_soon(),
+        )
+        assert consumer._waiting_for_ack is None
+
+    def test_ack__separate_partitions(self, *, consumer):
+        self._enable_acks(consumer)
+        assert consumer.ack(new_message(TP1, 30))
+        assert consumer.ack(new_message(TP2, 30))
+
+        assert consumer._acked[TP1] == [30]
+        assert consumer._acked[TP2] == [30]
+        assert consumer._n_acked == 2
+
+    def test_ack__out_of_order_offsets_are_sorted(self, *, consumer):
+        self._enable_acks(consumer)
+        for offset in (32, 30, 31):
+            assert consumer.ack(new_message(TP1, offset))
+
+        assert consumer._new_offset(TP1) == 32
+        assert consumer._acked[TP1] == [32]
+
+    def test_clean_unacked_messages(self, *, consumer):
+        acked = new_message(TP1, 30)
+        acked.acked = True
+        unacked = new_message(TP1, 31)
+        consumer._unacked_messages.update({acked, unacked})
+
+        consumer._clean_unacked_messages()
+
+        assert set(consumer._unacked_messages) == {unacked}
+
+    #
+    # Gap tracking + offset computation.
+    #
+
+    def test__add_gap__no_committed_offset(self, *, consumer):
+        consumer._add_gap(TP1, 300, 303)
+
+        assert consumer._gap[TP1] == [300, 301, 302]
+
+    def test__add_gap__partially_committed(self, *, consumer):
+        consumer._committed_offset[TP1] = 301
+
+        consumer._add_gap(TP1, 300, 305)
+
+        assert consumer._gap[TP1] == [302, 303, 304]
+
+    def test__add_gap__empty_range(self, *, consumer):
+        consumer._add_gap(TP1, 300, 300)
+
+        assert consumer._gap[TP1] == []
+
+    def test__new_offset__cleans_up_acked_index(self, *, consumer):
+        consumer._acked[TP1] = [1, 2, 3, 4, 5]
+        consumer._acked_index[TP1] = {1, 2, 3, 4, 5}
+
+        assert consumer._new_offset(TP1) == 5
+
+        # the committed offset is kept in the list of acked offsets,
+        # but all offsets in the batch are removed from the index.
+        assert consumer._acked[TP1] == [5]
+        assert consumer._acked_index[TP1] == set()
+
+    def test__new_offset__keeps_offsets_after_gap(self, *, consumer):
+        consumer._acked[TP1] = [1, 2, 3, 6, 7]
+        consumer._acked_index[TP1] = {1, 2, 3, 6, 7}
+
+        assert consumer._new_offset(TP1) == 3
+
+        assert consumer._acked[TP1] == [3, 6, 7]
+        assert consumer._acked_index[TP1] == {6, 7}
+
+    def test__new_offset__gap_above_max_acked_offset_is_kept(self, *,
+                                                             consumer):
+        consumer._acked[TP1] = [1, 2, 4]
+        consumer._gap[TP1] = [3, 9]
+
+        assert consumer._new_offset(TP1) == 4
+
+        # gap 3 was filled in, but 9 is above the highest acked offset
+        # and so must be kept until we have acked past it.
+        assert consumer._gap[TP1] == [9]
+
+    def test__new_offset__gaps_only(self, *, consumer):
+        consumer._gap[TP1] = [1, 2, 3]
+
+        # gaps alone must never advance the offset.
+        assert consumer._new_offset(TP1) is None
+        assert consumer._gap[TP1] == [1, 2, 3]
+
+    def test__new_offset__gap_at_start(self, *, consumer):
+        consumer._committed_offset[TP1] = None
+        consumer._add_gap(TP1, 0, 3)
+        consumer._acked[TP1] = [3, 4]
+
+        assert consumer._new_offset(TP1) == 4
+        assert consumer._gap[TP1] == []
+
+    def test_gap_and_ack__offset_spans_gap(self, *, consumer):
+        self._enable_acks(consumer)
+        # messages 31 and 32 are filtered out (e.g. by a topic filter),
+        # so they are registered as a gap.
+        assert consumer.ack(new_message(TP1, 30))
+        consumer._add_gap(TP1, 31, 33)
+        assert consumer.ack(new_message(TP1, 33))
+
+        assert consumer._new_offset(TP1) == 33
+
+    def test_gap_and_ack__gap_before_committed_offset_ignored(self, *,
+                                                              consumer):
+        self._enable_acks(consumer)
+        consumer._committed_offset[TP1] = 33
+        consumer._add_gap(TP1, 30, 33)
+
+        assert consumer._gap[TP1] == []
+        assert consumer.ack(new_message(TP1, 34))
+        assert consumer._new_offset(TP1) == 34
+
+    #
+    # Commit paths.
+    #
+
+    @pytest.mark.asyncio
+    async def test_commit__end_to_end(self, *, consumer):
+        self._enable_acks(consumer)
+        consumer.current_assignment.update({TP1, TP2})
+        consumer._commit = AsyncMock(return_value=True)
+        consumer.app.tables = Mock(name='tables')
+
+        for offset in (30, 31, 32):
+            consumer.ack(new_message(TP1, offset))
+        consumer.ack(new_message(TP2, 10))
+
+        assert await consumer.commit()
+
+        assert consumer._committed_offset[TP1] == 32
+        assert consumer._committed_offset[TP2] == 10
+        consumer._commit.assert_called_once_with({TP1: 32, TP2: 10})
+
+        # nothing new acked: second commit is a no-op.
+        assert not await consumer.commit()
+        assert consumer._commit.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_commit__only_commits_up_to_gap(self, *, consumer):
+        self._enable_acks(consumer)
+        consumer.current_assignment.update({TP1})
+        consumer._commit = AsyncMock(return_value=True)
+        consumer.app.tables = Mock(name='tables')
+
+        for offset in (30, 31, 33, 34):
+            consumer.ack(new_message(TP1, offset))
+
+        assert await consumer.commit()
+
+        consumer._commit.assert_called_once_with({TP1: 31})
+        assert consumer._committed_offset[TP1] == 31
+        # the offsets after the missing 32 are still pending.
+        assert consumer._acked[TP1] == [31, 33, 34]
+
+    @pytest.mark.asyncio
+    async def test_commit__filters_by_topic(self, *, consumer):
+        self._enable_acks(consumer)
+        consumer.current_assignment.update({TP1, TP3})
+        consumer._commit = AsyncMock(return_value=True)
+        consumer.app.tables = Mock(name='tables')
+
+        consumer.ack(new_message(TP1, 30))
+        consumer.ack(new_message(TP3, 40))
+
+        assert await consumer.commit({TP3.topic})
+
+        consumer._commit.assert_called_once_with({TP3: 40})
+        assert consumer._committed_offset[TP1] is None
+        assert consumer._committed_offset[TP3] == 40
+
+    @pytest.mark.asyncio
+    async def test_commit__concurrent_calls(self, *, consumer):
+        on_commit = Mock(name='on_commit')
+
+        async def force_commit(topics, start_new_transaction=True):
+            on_commit(topics)
+            await asyncio.sleep(0.01)
+            return True
+
+        consumer.force_commit = force_commit
+
+        rets = await asyncio.gather(
+            consumer.commit(),
+            consumer.commit(),
+        )
+
+        # only one of the two commits actually committed,
+        # the other waited for the original commit to finish.
+        assert sorted(rets, key=bool) == [False, True]
+        assert on_commit.call_count == 1
+        assert consumer._commit_fut is None
+
+    @pytest.mark.asyncio
+    async def test_commit__new_commit_after_previous_finished(self, *,
+                                                              consumer):
+        consumer.force_commit = AsyncMock(return_value=True)
+
+        assert await consumer.commit()
+        assert consumer._commit_fut is None
+        assert await consumer.commit()
+        assert consumer.force_commit.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_commit__unsets_commit_fut_on_error(self, *, consumer):
+        consumer.force_commit = AsyncMock(side_effect=RuntimeError())
+
+        with pytest.raises(RuntimeError):
+            await consumer.commit()
+
+        assert consumer._commit_fut is None
+
+    @pytest.mark.asyncio
+    async def test_commit_offsets__revoked_partitions_discarded(self, *,
+                                                                consumer):
+        consumer._commit = AsyncMock(return_value=True)
+        consumer.current_assignment.update({TP1})
+        consumer.app.tables = Mock(name='tables')
+
+        assert await consumer._commit_offsets({TP1: 3003, TP2: 6006})
+
+        consumer._commit.assert_called_once_with({TP1: 3003})
+        consumer.app.tables.on_commit.assert_called_once_with({TP1: 3003})
+        assert consumer._committed_offset[TP1] == 3003
+        # revoked partition must not be marked as committed.
+        assert consumer._committed_offset[TP2] is None
+
+    @pytest.mark.asyncio
+    async def test_commit_offsets__all_partitions_revoked(self, *, consumer):
+        consumer._commit = AsyncMock(return_value=True)
+        consumer.current_assignment.clear()
+
+        assert not await consumer._commit_offsets({TP1: 3003})
+
+        consumer._commit.assert_not_called()
+        assert consumer._committed_offset[TP1] is None
+
+    @pytest.mark.asyncio
+    async def test_commit_offsets__driver_did_not_commit(self, *, consumer):
+        consumer._commit = AsyncMock(return_value=False)
+        consumer.current_assignment.update({TP1})
+        consumer.app.tables = Mock(name='tables')
+
+        assert not await consumer._commit_offsets({TP1: 3003})
+
+        consumer.app.tables.on_commit.assert_not_called()
+        # NOTE: current behavior is to mark the offset as committed even
+        # though the driver reported that no commit was performed.
+        assert consumer._committed_offset[TP1] == 3003
+
+    @pytest.mark.asyncio
+    async def test_commit_and_end_transactions(self, *, consumer):
+        consumer.commit = AsyncMock()
+        await consumer.commit_and_end_transactions()
+        consumer.commit.assert_called_once_with(start_new_transaction=False)
+
+    @pytest.mark.asyncio
+    async def test_wait_empty__stops_when_commit_acks_all(self, *, consumer):
+        message = new_message(TP1, 30)
+        consumer._unacked_messages = {message}
+        consumer._wait_for_ack = AsyncMock()
+        consumer.commit_and_end_transactions = AsyncMock()
+
+        async def on_commit():
+            consumer._unacked_messages.clear()
+            return True
+        consumer.commit = AsyncMock(side_effect=on_commit)
+
+        await consumer.wait_empty()
+
+        consumer.commit.assert_called_once_with()
+        # no need to wait for acks: commit already emptied the buffer.
+        consumer._wait_for_ack.assert_not_called()
+        consumer.commit_and_end_transactions.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    async def test_wait_empty__waits_for_ack(self, *, consumer):
+        message = new_message(TP1, 30)
+        consumer._unacked_messages = {message}
+        consumer.commit = AsyncMock(return_value=True)
+        consumer.commit_and_end_transactions = AsyncMock()
+
+        async def on_wait_for_ack(timeout):
+            message.acked = True
+        consumer._wait_for_ack = AsyncMock(side_effect=on_wait_for_ack)
+
+        await consumer.wait_empty()
+
+        consumer._wait_for_ack.assert_called_once_with(timeout=1)
+        # message was acked while waiting, so it was cleaned up.
+        assert not consumer._unacked_messages
+
+    @pytest.mark.asyncio
+    async def test_commit_handler__stopped_while_sleeping(self, *, consumer):
+        consumer.commit = AsyncMock(name='commit')
+
+        async def on_sleep(secs, **kwargs):
+            consumer._stopped.set()
+        consumer.sleep = AsyncMock(name='sleep', side_effect=on_sleep)
+
+        await consumer._commit_handler(consumer)
+
+        consumer.sleep.assert_called_once_with(consumer.commit_interval)
+        consumer.commit.assert_not_called()
+
+    #
+    # Flow control/seeking.
+    #
+
+    def test_pause_partitions__active_partitions_not_cached(self, *,
+                                                            consumer):
+        consumer._active_partitions = None
+        consumer.current_assignment.update({TP1, TP2})
+
+        consumer.pause_partitions([TP2])
+
+        assert consumer._active_partitions == {TP1}
+        assert consumer._paused_partitions == {TP2}
+
+    def test_pause_partitions__unassigned_partition(self, *, consumer):
+        consumer._active_partitions = {TP1}
+
+        consumer.pause_partitions([TP3])
+
+        assert consumer._active_partitions == {TP1}
+        assert consumer._paused_partitions == {TP3}
+
+    def test_resume_partitions__not_paused(self, *, consumer):
+        consumer._active_partitions = {TP1}
+        consumer._paused_partitions = set()
+
+        consumer.resume_partitions([TP2])
+
+        assert consumer._active_partitions == {TP1, TP2}
+        assert not consumer._paused_partitions
+
+    def test_set_active_tps__excludes_paused(self, *, consumer):
+        consumer._paused_partitions = {TP2}
+
+        assert consumer._set_active_tps({TP1, TP2, TP3}) == {TP1, TP3}
+        assert consumer._active_partitions == {TP1, TP3}
+
+    @pytest.mark.asyncio
+    async def test_on_partitions_assigned__excludes_paused(self, *, consumer):
+        consumer._on_partitions_assigned = AsyncMock(name='opa')
+        consumer._paused_partitions = {TP2, TP3}
+
+        await consumer.on_partitions_assigned({TP1, TP2})
+
+        # TP3 is no longer assigned, so it is no longer paused,
+        # while TP2 is still assigned and stays paused.
+        assert consumer._paused_partitions == {TP2}
+        assert consumer._active_partitions == {TP1}
+        consumer._on_partitions_assigned.assert_called_once_with({TP1, TP2})
+
+    @pytest.mark.asyncio
+    async def test_on_partitions_revoked__updates_paused(self, *, consumer):
+        consumer._on_partitions_revoked = AsyncMock(name='opr')
+        consumer._active_partitions = {TP1, TP2}
+        consumer._paused_partitions = {TP2}
+
+        await consumer.on_partitions_revoked({TP2})
+
+        assert consumer._active_partitions == {TP1}
+        assert not consumer._paused_partitions
+
+    @pytest.mark.asyncio
+    async def test_on_partitions_revoked__active_not_cached(self, *,
+                                                            consumer):
+        consumer._on_partitions_revoked = AsyncMock(name='opr')
+        consumer._active_partitions = None
+
+        await consumer.on_partitions_revoked({TP2})
+
+        assert consumer._active_partitions is None
+
+    @pytest.mark.asyncio
+    async def test_perform_seek__negative_and_zero_offsets(self, *, consumer):
+        consumer._read_offset.update({TP1: 3001, TP2: 3002, TP3: 3003})
+        consumer.seek_to_committed = AsyncMock(return_value={
+            TP1: -1001,
+            TP2: 0,
+            TP3: None,
+        })
+
+        await consumer.perform_seek()
+
+        # a negative committed offset means "no committed offset",
+        # so we must read from the beginning.
+        assert consumer._read_offset[TP1] is None
+        assert consumer._read_offset[TP2] == 0
+        assert consumer._read_offset[TP3] is None
+
+        assert consumer._committed_offset[TP1] == -1001
+        assert consumer._committed_offset[TP2] is None
+        assert consumer._committed_offset[TP3] is None
+
+    @pytest.mark.asyncio
+    async def test_seek__zero_offset(self, *, consumer):
+        consumer._read_offset[TP1] = 301
+        consumer._seek = AsyncMock()
+
+        await consumer.seek(TP1, 0)
+
+        assert consumer._read_offset[TP1] is None
+        consumer._seek.assert_called_once_with(TP1, 0)
+
+    def test_verify_recovery_event_path(self, *, consumer):
+        assert consumer.verify_recovery_event_path(30.1, TP1) is None
+
+    #
+    # Fetcher loop.
+    #
+
+    async def _drain(self, consumer, batches):
+        fetcher_stopped = Mock(return_value=False)
+        fetcher = Mock(name='fetcher',
+                       _stopped=Mock(is_set=fetcher_stopped))
+        pending = iter(batches)
+
+        async def getmany(timeout):
+            try:
+                batch = next(pending)
+            except StopIteration:
+                fetcher_stopped.return_value = True
+                return
+            for tp, message in batch:
+                yield tp, message
+
+        consumer.getmany = getmany
+        await consumer._drain_messages(fetcher)
+        return fetcher
+
+    def _running_fetcher(self):
+        return Mock(name='fetcher',
+                    _stopped=Mock(is_set=Mock(return_value=False)))
+
+    def _getmany_raising(self, exc):
+        def getmany(timeout):
+            raise exc
+        return getmany
+
+    @pytest.mark.asyncio
+    async def test_drain_messages(self, *, consumer):
+        self._enable_acks(consumer)
+        callback = consumer.callback = AsyncMock(name='callback')
+
+        messages = [new_message(TP1, offset) for offset in (5, 8, 8, 9)]
+        await self._drain(consumer, [[(TP1, m) for m in messages]])
+
+        # the duplicate message for offset 8 was dropped.
+        assert callback.call_count == 3
+        callback.coro.assert_has_calls([
+            call(messages[0]),
+            call(messages[1]),
+            call(messages[3]),
+        ])
+        assert consumer._read_offset[TP1] == 9
+        # 6 and 7 were never received: registered as a gap.
+        # The gap before the first message read is not registered,
+        # as we do not know where the partition started.
+        assert consumer._gap[TP1] == [6, 7]
+
+    @pytest.mark.asyncio
+    async def test_drain_messages__acks_disabled_no_gaps(self, *, consumer):
+        self._enable_acks(consumer, enabled=False)
+        consumer.callback = AsyncMock(name='callback')
+
+        messages = [new_message(TP1, offset) for offset in (5, 8)]
+        await self._drain(consumer, [[(TP1, m) for m in messages]])
+
+        assert consumer._gap[TP1] == []
+        assert consumer._read_offset[TP1] == 8
+
+    @pytest.mark.asyncio
+    async def test_drain_messages__commit_every(self, *, consumer):
+        self._enable_acks(consumer)
+        consumer.callback = AsyncMock(name='callback')
+        consumer.commit = AsyncMock(name='commit')
+        consumer._commit_every = 2
+        consumer._n_acked = 2
+
+        await self._drain(consumer, [[(TP1, new_message(TP1, 5))]])
+
+        consumer.commit.assert_called_once_with()
+        assert consumer._n_acked == 0
+
+    @pytest.mark.asyncio
+    async def test_drain_messages__consumer_stopped_errors(self, *, consumer):
+        consumer.callback = AsyncMock(name='callback')
+
+        class ConsumerStopped(Exception):
+            ...
+
+        consumer.consumer_stopped_errors = (ConsumerStopped,)
+        consumer.getmany = self._getmany_raising(ConsumerStopped())
+
+        consumer.app._stopped.set()
+        # app is stopping: error is ignored.
+        await consumer._drain_messages(self._running_fetcher())
+
+        consumer.app._stopped.clear()
+        with pytest.raises(ConsumerStopped):
+            await consumer._drain_messages(self._running_fetcher())
+
+    @pytest.mark.asyncio
+    async def test_drain_messages__cancelled(self, *, consumer):
+        consumer.callback = AsyncMock(name='callback')
+        consumer.getmany = self._getmany_raising(asyncio.CancelledError())
+
+        consumer.app._stopped.set()
+        await consumer._drain_messages(self._running_fetcher())
+
+        consumer.app._stopped.clear()
+        with pytest.raises(asyncio.CancelledError):
+            await consumer._drain_messages(self._running_fetcher())
+
+    @pytest.mark.asyncio
+    async def test_drain_messages__raises(self, *, consumer):
+        consumer.callback = AsyncMock(name='callback')
+        consumer.getmany = self._getmany_raising(KeyError('foo'))
+
+        with pytest.raises(KeyError):
+            await consumer._drain_messages(self._running_fetcher())
+
 
 class test_ConsumerThread:
 
@@ -1270,6 +1951,12 @@ class test_ThreadDelegateConsumer:
 
     def test_verify_event_path(self, *, consumer):
         assert consumer.verify_event_path(30.1, TP1) is None
+
+    def test_verify_recovery_event_path(self, *, consumer):
+        ret = consumer.verify_recovery_event_path(30.1, TP1)
+        consumer._thread.verify_recovery_event_path.assert_called_once_with(
+            30.1, TP1)
+        assert ret is consumer._thread.verify_recovery_event_path()
 
     @pytest.mark.asyncio
     async def test_verify_all_partitions_active(self, *, consumer):
