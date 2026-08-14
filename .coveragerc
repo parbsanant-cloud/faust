@@ -20,7 +20,6 @@ omit =
     */faust/cli/tables.py
     */faust/cli/worker.py
     */faust/web/apps/*
-    */faust/assignor/*
     */faust/transport/drivers/memory.py
     */faust/transport/drivers/confluent.py
 
