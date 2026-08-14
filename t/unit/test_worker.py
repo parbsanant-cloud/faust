@@ -5,7 +5,13 @@ from pathlib import Path
 
 import pytest
 from faust import Sensor
-from faust.worker import Worker
+from faust.types import TP
+from faust.worker import (
+    Worker,
+    _iter_consecutive_numbers,
+    _partition_set_logtable,
+    _repr_partition_set,
+)
 from faust.utils import terminal
 from mode.utils.logging import CompositeLogger
 from mode.utils.trees import Node
@@ -40,6 +46,22 @@ class test_Worker:
         assert w3.redirect_stdouts_level == 10
         w4 = Worker(app, logging_config={'foo': 1})
         assert w4.logging_config == {'foo': 1}
+
+    def test_constructor__logging_config_from_app(self, app):
+        app.conf.logging_config = {'version': 1}
+        w = Worker(app)
+        assert w.logging_config == {'version': 1}
+        # the app configuration is copied, not shared.
+        assert w.logging_config is not app.conf.logging_config
+
+    def test_constructor__explicit_logging_config_wins(self, app):
+        app.conf.logging_config = {'version': 1}
+        w = Worker(app, logging_config={'version': 2})
+        assert w.logging_config == {'version': 2}
+
+    def test_constructor__blocking_timeout_defaults_to_zero(self, app):
+        assert Worker(app).blocking_timeout == 0.0
+        assert Worker(app, blocking_timeout=3.0).blocking_timeout == 3.0
 
     def test_set_sensors(self, app):
         assert Worker(app, sensors=[1, 2]).sensors == {1, 2}
@@ -96,6 +118,37 @@ class test_Worker:
         await worker.on_startup_finished()
         worker.maybe_start_blockdetection.assert_called_once_with()
         worker._on_startup_end_spinner.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    async def test_maybe_start_blockdetection(self, worker):
+        worker.blocking_timeout = 10.0
+        worker._blocking_detector = Mock(
+            name='blocking_detector',
+            maybe_start=AsyncMock(),
+        )
+        await worker.maybe_start_blockdetection()
+        worker.blocking_detector.maybe_start.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    async def test_maybe_start_blockdetection__disabled(self, worker):
+        worker.blocking_timeout = 0.0
+        worker._blocking_detector = Mock(
+            name='blocking_detector',
+            maybe_start=AsyncMock(),
+        )
+        await worker.maybe_start_blockdetection()
+        worker.blocking_detector.maybe_start.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_on_startup_finished__starts_blockdetection(self, worker):
+        worker.blocking_timeout = 10.0
+        worker._blocking_detector = Mock(
+            name='blocking_detector',
+            maybe_start=AsyncMock(),
+        )
+        worker._on_startup_end_spinner = Mock(name='on_startup_end_spinner')
+        await worker.on_startup_finished()
+        worker.blocking_detector.maybe_start.assert_called_once_with()
 
     def test_on_startup_end_spinner(self, worker):
         spinner = worker.spinner = Mock(
@@ -264,3 +317,39 @@ class test_Worker:
             ),
             logging.INFO,
         )
+
+
+@pytest.mark.parametrize('numbers,expected', [
+    ([], []),
+    ([1], ['1']),
+    ([1, 2], ['1-2']),
+    ([1, 3], ['1', '3']),
+    ([1, 2, 3, 7, 8, 9, 10, 34, 35, 36, 37, 38, 50],
+     ['1-3', '7-10', '34-38', '50']),
+])
+def test_iter_consecutive_numbers(numbers, expected):
+    assert list(_iter_consecutive_numbers(numbers)) == expected
+
+
+@pytest.mark.parametrize('partitions,expected', [
+    ({3}, '{3}'),
+    ({1, 2, 3}, '{1-3}'),
+    ({3, 1, 2, 9, 8, 7, 10, 50}, '{1-3, 7-10, 50}'),
+])
+def test_repr_partition_set(partitions, expected):
+    assert _repr_partition_set(partitions) == expected
+
+
+def test_partition_set_logtable():
+    table = _partition_set_logtable([
+        TP('foo', 1),
+        TP('foo', 2),
+        TP('foo', 5),
+        TP('bar', 0),
+    ])
+    assert table.startswith('\n')
+    assert 'Topic Partition Set' in table
+    assert '{1-2, 5}' in table
+    assert '{0}' in table
+    # topics are sorted by name.
+    assert table.index('bar') < table.index('foo')
