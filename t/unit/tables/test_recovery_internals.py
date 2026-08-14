@@ -2,7 +2,7 @@ import asyncio
 from collections import Counter, deque
 
 import pytest
-from mode.utils.mocks import AsyncMock, MagicMock, Mock
+from mode.utils.mocks import AsyncMock, MagicMock, Mock, patch
 
 from faust.exceptions import ConsistencyError
 from faust.tables.recovery import (
@@ -915,10 +915,21 @@ class test_Recovery_restart_recovery:
         consumer.highwaters.assert_not_called()
 
 
+#: Fixed value returned by the patched clock, so tests never depend on
+#: the real (uptime-dependent) monotonic clock.
+NOW = 1000.0
+
+
 class test_Recovery_stats_publishing:
 
     @pytest.fixture()
-    def recovery_with_timer(self, *, recovery):
+    def frozen_monotonic(self):
+        with patch('faust.tables.recovery.monotonic',
+                   return_value=NOW) as monotonic:
+            yield monotonic
+
+    @pytest.fixture()
+    def recovery_with_timer(self, *, recovery, frozen_monotonic):
         recovery.sleep = AsyncMock()
         recovery.log = Mock(name='log')
 
@@ -964,6 +975,7 @@ class test_Recovery_stats_publishing:
         await Recovery._publish_stats(recovery)
 
         recovery._verify_remaining.assert_called_once()
+        assert recovery._verify_remaining.call_args[0][0] == NOW
         assert recovery._verify_remaining.call_args[0][1] == {
             TP1: RecoveryStats(highwater=30, offset=10, remaining=20),
         }
@@ -984,7 +996,7 @@ class test_Recovery_stats_publishing:
             self, *, recovery_with_timer):
         recovery = recovery_with_timer
         recovery.in_recovery = True
-        recovery._recovery_started_at = -1000.0
+        recovery._recovery_started_at = NOW - 60.0
 
         await Recovery._publish_stats(recovery)
 
@@ -995,7 +1007,7 @@ class test_Recovery_stats_publishing:
             self, *, recovery_with_timer):
         recovery = recovery_with_timer
         recovery.in_recovery = True
-        recovery._recovery_started_at = 1000.0
+        recovery._recovery_started_at = NOW - 1.0
 
         await Recovery._publish_stats(recovery)
 
