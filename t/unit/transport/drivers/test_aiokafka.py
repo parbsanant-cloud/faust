@@ -530,6 +530,45 @@ class test_VEP_stream_idle_highwater_same_has_acks_everything_OK(
         logger.error.assert_not_called()
 
 
+class test_VEP_no_monitor(test_verify_event_path_base):
+    has_monitor = False
+    highwater = 20
+    committed_offset = 10
+    acks_enabled = True
+
+    def test_no_monitor(self, *, cthread, now, tp, logger):
+        self._set_last_request(now - 10.0)
+        self._set_last_response(now - 5.0)
+        self._set_started(now - cthread.tp_commit_timeout_secs * 2)
+        app_type = type(cthread.consumer.app)
+        # App.monitor is a property creating a monitor on demand,
+        # so patch the class to make it return None.
+        with patch.object(app_type, 'monitor', None):
+            assert cthread.verify_event_path(now, tp) is None
+        # without a monitor there is no stream_inbound_time to compare
+        # against, so no slow processing error can be logged.
+        logger.error.assert_not_called()
+        cthread.highwater.assert_not_called()
+
+
+class test_VEP_recovery(test_verify_event_path_base):
+    highwater = 20
+    committed_offset = 10
+    acks_enabled = True
+
+    def test_no_fetch_since_start(self, *, cthread, now, tp, logger):
+        self._set_started(now - cthread.tp_fetch_request_timeout_secs * 2)
+        assert cthread.verify_recovery_event_path(now, tp) is None
+        logger.error.assert_called_once()
+
+    def test_everything_ok(self, *, cthread, now, tp, logger):
+        self._set_last_request(now - 10.0)
+        self._set_last_response(now - 5.0)
+        self._set_started(now - 300.0)
+        assert cthread.verify_recovery_event_path(now, tp) is None
+        logger.error.assert_not_called()
+
+
 class test_VEP_stream_idle_highwater_no_inbound(
         test_verify_event_path_base):
     highwater = 20
@@ -1015,6 +1054,20 @@ class test_AIOKafkaConsumerThread(AIOKafkaConsumerThreadFixtures):
         ])
 
     @pytest.mark.asyncio
+    async def test__seek_wait__deletes_read_offset(self, *, cthread,
+                                                   _consumer):
+        cthread._consumer = _consumer
+        cthread.consumer._read_offset.clear()
+        cthread.consumer._read_offset[TP1] = 30
+
+        await cthread._seek_wait(_consumer, {TP1: 0})
+
+        # seeking to the beginning must forget the read offset,
+        # or messages will be considered duplicates and dropped.
+        assert TP1 not in cthread.consumer._read_offset
+        _consumer.seek.assert_called_once_with(TP1, 0)
+
+    @pytest.mark.asyncio
     async def test__seek_wait__empty(self, *, cthread, _consumer):
         await cthread._seek_wait(_consumer, {})
 
@@ -1463,6 +1516,13 @@ class test_Producer:
         await producer.on_stop()
         assert producer._producer is None
         _producer.stop.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    async def test_on_stop__no_producer(self, *, producer, _producer):
+        producer._producer = None
+        await producer.on_stop()
+        assert producer._producer is None
+        _producer.stop.assert_not_called()
 
     def test_supports_headers__not_ready(self, *, producer):
         producer._producer.client = None
